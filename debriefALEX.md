@@ -16,3 +16,51 @@ I have not yet, at this stage, configured GitHub Actions and automated deploymen
 * AlexS3VectorsAccess - This is a custom policy created specifically for ALEX. It gives permission to use S3 Vectors, which stores vector data that can later be searched and retrieved by the application.
 
 And I added my existing IAM user, aiengineer, to the group so that it can access these services. 
+
+→ The second phase was deploying a SageMaker Serverless endpoint responsible for generating embeddings for ALEX's knowledge base. Embeddings are numerical representations of text. They allow the application to compare information based on its meaning rather than just matching exact words. This is useful when ALEX needs to retrieve relevant financial information to answer a user's questions.
+
+* I used Amazon SageMaker because it’s a machine learning platform provided by AWS. It allows developers to deploy models, manage their infrastructure, monitor performance, and scale their applications. It also helps configure it with serverless deployment - The endpoint can automatically scale based on usage and scale down when it is idle, helping reduce costs.
+
+The next part was configuring terraform and deploying the SageMaker infrastructure - Terraform created the infrastructure required to host the embedding model:
+
+* IAM Role: Provides SageMaker with the permissions required to access AWS services and perform its tasks.
+* SageMaker Model: Defines the model configuration and specifies the HuggingFace model to be used. The HuggingFace container configuration handles downloading the model.
+* Serverless Endpoint: Provides an interface through which the application can send text and receive embedding results.
+
+— After deployment, I used the Terraform outputs to identify the endpoint configuration and updated the project's .env file with the SageMaker endpoint name and further tested the SageMaker endpoint using the AWS CLI. The test involved sending a sample text payload to the endpoint and receiving the output in JSON format. The text "vectorize me" was processed by the embedding model and converted into a numerical vector containing 384 floating-point values. This demonstrated how text can be converted into embeddings that can later be stored and searched within ALEX's knowledge base.
+
+
+
+— I used a serverless endpoint instead of an always-on SageMaker endpoint.
+
+A serverless endpoint can scale down when it is not being used and automatically handle incoming requests when needed. This helps reduce the cost of keeping a model available for occasional requests.
+
+During this guide, I also explored the concept of MLOps.
+
+MLOps stands for Machine Learning Operations. It involves applying DevOps principles to machine learning systems so that models can be deployed, maintained, monitored, and updated reliably.
+
+Some important MLOps concepts I learned about include:
+
+* Model Versioning: Keeping track of different versions of a model as it evolves.
+* Model Monitoring: Observing model performance and identifying potential problems.
+* A/B Testing: Comparing different model versions to determine which performs better.
+* Automated Retraining: Updating models when their performance decreases or when new data becomes available.
+* Model Registry: Maintaining a central place to manage and track approved model versions.
+* Pipeline Automation: Automating the steps involved in managing the machine learning workflow.
+
+-I learned about model drift, which occurs when a model's performance becomes less reliable because the data or conditions it encounters in production change over time.
+
+For example, in a financial application like ALEX, new financial terminology, changing user queries, and evolving market conditions may affect the relevance of information processed by the system.
+
+SageMaker Model Monitor can help identify changes in data patterns and alert developers when the model's inputs or outputs differ significantly from expected baselines.
+
+
+
+— SageMaker is useful when developers need to deploy a specific model, manage its infrastructure, customize its behavior, and monitor its performance.
+
+Amazon Bedrock is useful when developers want to access managed foundation models through APIs without having to manage the model hosting infrastructure themselves.
+
+
+
+
+
