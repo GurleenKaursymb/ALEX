@@ -29,8 +29,6 @@ The next part was configuring terraform and deploying the SageMaker infrastructu
 
 — After deployment, I used the Terraform outputs to identify the endpoint configuration and updated the project's .env file with the SageMaker endpoint name and further tested the SageMaker endpoint using the AWS CLI. The test involved sending a sample text payload to the endpoint and receiving the output in JSON format. The text "vectorize me" was processed by the embedding model and converted into a numerical vector containing 384 floating-point values. This demonstrated how text can be converted into embeddings that can later be stored and searched within ALEX's knowledge base.
 
-
-
 — I used a serverless endpoint instead of an always-on SageMaker endpoint.
 
 A serverless endpoint can scale down when it is not being used and automatically handle incoming requests when needed. This helps reduce the cost of keeping a model available for occasional requests.
@@ -59,6 +57,18 @@ SageMaker Model Monitor can help identify changes in data patterns and alert dev
 — SageMaker is useful when developers need to deploy a specific model, manage its infrastructure, customize its behavior, and monitor its performance.
 
 Amazon Bedrock is useful when developers want to access managed foundation models through APIs without having to manage the model hosting infrastructure themselves.
+
+→ In the third phase, I worked on building the document ingestion pipeline. This pipeline allows ALEX to take financial research documents, convert their text into numerical embeddings, and store them in a vector database so that the information can be retrieved later.
+
+I created an S3 Vector bucket through the AWS Management Console. Unlike regular S3 buckets, S3 Vectors uses a separate namespace designed specifically for vector storage. After creating the bucket, I created a vector index named financial-research. I also added text under Non-filterable metadata before creating the index. This was important because S3 Vectors has a 2 KB limit for each piece of filterable metadata, while financial research documents can contain much longer text. Setting this key as non-filterable allows longer text to be stored without running into that filterable metadata size limitation. 
+
+* The next step was preparing the lambda deployment package. The packaging process installed the required dependencies and created a lambda_function.zip file containing the Lambda function and its dependencies. This package was required because AWS Lambda needs the function code and its dependencies in a deployment-ready format. Terraform used this package while creating the Lambda infrastructure.
+* I then initialized Terraform and applied the configuration to deploy the infrastructure. Terraform created the resources required for the ingestion pipeline, including the Lambda function and API Gateway endpoint. API Gateway provides an HTTP interface through which documents can be submitted to the Lambda function. API key authentication was configured to control access to this endpoint. The deployment completed successfully, and Terraform displayed the outputs required for the next configuration stage. 
+* These included the S3 Vector bucket name, API endpoint URL, and API key ID. I used the AWS CLI to retrieve the API key value and planned to save these details in the project's .env file.
+* The configuration allows the application to identify the correct vector bucket and communicate with the ingestion API securely using the API key.
+* The ingestion pipeline connects multiple AWS services to process and store financial research.
+
+
 
 
 
