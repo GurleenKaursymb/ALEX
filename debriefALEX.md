@@ -68,6 +68,46 @@ I created an S3 Vector bucket through the AWS Management Console. Unlike regular
 * The configuration allows the application to identify the correct vector bucket and communicate with the ingestion API securely using the API key.
 * The ingestion pipeline connects multiple AWS services to process and store financial research.
 
+→ In the fourth phase, I deployed the Researcher Agent for ALEX, an AI-powered service that generates financial research and automatically stores the generated information in the project's knowledge base. The Researcher accepts research requests, uses an AI model to generate investment insights, and sends the results to the ingestion pipeline for storage and later retrieval. The service is deployed as an AWS Lambda function packaged inside a Docker container.
+
+The next step was configuring the infrastructure. I configured the required values in the project’s .env and terraform.tfvars files, including the AWS region for deploying the infrastructure, the OpenAI API key for OpenAI Agents SDK tracing, the ALEX API endpoint and API key, and the Bedrock region and researcher model.
+
+I used Amazon Nova Pro through AWS Bedrock as the AI model. Bedrock handles model inference, while the OpenAI Agents SDK is used for agent orchestration and tracing.
+
+This helped me understand that an application can use different services for different purposes instead of depending on a single AI provider for everything.
+
+Next, I ran the deployment script. It created an Amazon ECR repository to store the Docker image and built the Researcher Docker image for the required linux/amd64 architecture. The image is then pushed to ECR, and Terraform is run to create the Lambda function, its IAM role, and its public Function URL. The Lambda function takes a bit to become active and then the service URL is displayed. 
+
+The Researcher uses multiple AWS services and tools to complete its tasks:
+- AWS Lambda: Runs the Researcher service without requiring a continuously running server.
+- Amazon ECR: Stores the Docker image used by Lambda.
+- Amazon Bedrock: Provides access to the Amazon Nova Pro model.
+- OpenAI Agents SDK: Handles agent orchestration and tracing.
+- Playwright MCP: Allows the agent to browse websites and retrieve information.
+- API Gateway and the Ingestion Lambda: Receive and process the generated research.
+- SageMaker: Generates embeddings for the research content.
+- S3 Vectors: Stores the research in the project's knowledge base
+
+* This gave me a very good understanding of how different cloud services can work together to build an agentic AI application.
+
+The next part was basically testing the deployment. 
+
+Before generating new research, I ran cleanup_s3vectors.py from backend/ingest to clear the existing test data.
+
+The cleanup completed successfully and deleted four existing vectors.
+
+I then ran uv run test_research.py from backend/researcher. 
+
+-— My next step was to test the complete research pipeline. The Researcher Agent generates financial research using its AI model and browsing capabilities. The generated content is automatically sent to the ingestion pipeline. The ingestion Lambda processes the content, SageMaker generates its embeddings, and S3 Vectors stores the information along with relevant metadata. I then used the search script to verify that the generated research was available in the vector database. I also tested semantic search using different queries. This demonstrated that the system can retrieve related information based on meaning, even when the search query does not use exactly the same words as the stored research.
+
+* This gave me a very good understanding of how vector databases support information retrieval in AI applications.
+
+— I also explored an optional automated research feature using Amazon EventBridge and another Lambda function. When enabled, the scheduler triggers research every two hours. This allows the knowledge base to continuously collect financial information without requiring every research request to be started manually. I kept the scheduler disabled to avoid unnecessary background executions and potential AWS costs. 
+
+
+
+
+
 
 
 
