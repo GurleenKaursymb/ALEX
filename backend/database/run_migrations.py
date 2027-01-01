@@ -1,39 +1,37 @@
+
 #!/usr/bin/env python3
 """
-Simple migration runner that executes statements one by one
+Database migration runner for Neon PostgreSQL.
+Creates ALEX tables, indexes, functions, and triggers.
 """
 
 import os
 import sys
-import boto3
-
-sys.stdout.reconfigure(encoding="utf-8")
+import re
 from pathlib import Path
-from botocore.exceptions import ClientError
+
+import psycopg
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv(override=True)
+sys.stdout.reconfigure(encoding="utf-8")
 
-# Get config from environment
-cluster_arn = os.environ.get("AURORA_CLUSTER_ARN")
-secret_arn = os.environ.get("AURORA_SECRET_ARN")
-database = os.environ.get("AURORA_DATABASE", "alex")
-region = os.environ.get("DEFAULT_AWS_REGION", "us-east-1")
+# Load the project root .env file.
+project_root = Path(__file__).resolve().parents[2]
+load_dotenv(project_root / ".env")
 
-if not cluster_arn or not secret_arn:
-    raise ValueError("Missing AURORA_CLUSTER_ARN or AURORA_SECRET_ARN in environment variables")
+database_url = os.environ.get("DATABASE_URL")
 
-client = boto3.client("rds-data", region_name=region)
+if not database_url:
+    raise ValueError(
+        "DATABASE_URL is missing. "
+        "Add your Neon PostgreSQL connection string to the project root .env file."
+    )
 
-# Read migration file
-with open("migrations/001_schema.sql") as f:
-    sql = f.read()
-
-# Define statements in order (since splitting is complex)
+# Define database statements in execution order.
 statements = [
     # Extension
     'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"',
+
     # Tables
     """CREATE TABLE IF NOT EXISTS users (
         clerk_user_id VARCHAR(255) PRIMARY KEY,
@@ -45,6 +43,7 @@ statements = [
         created_at TIMESTAMP DEFAULT NOW(),
         updated_at TIMESTAMP DEFAULT NOW()
     )""",
+
     """CREATE TABLE IF NOT EXISTS instruments (
         symbol VARCHAR(20) PRIMARY KEY,
         name VARCHAR(255) NOT NULL,
@@ -56,6 +55,7 @@ statements = [
         created_at TIMESTAMP DEFAULT NOW(),
         updated_at TIMESTAMP DEFAULT NOW()
     )""",
+
     """CREATE TABLE IF NOT EXISTS accounts (
         id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
         clerk_user_id VARCHAR(255) REFERENCES users(clerk_user_id) ON DELETE CASCADE,
@@ -66,6 +66,7 @@ statements = [
         created_at TIMESTAMP DEFAULT NOW(),
         updated_at TIMESTAMP DEFAULT NOW()
     )""",
+
     """CREATE TABLE IF NOT EXISTS positions (
         id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
         account_id UUID REFERENCES accounts(id) ON DELETE CASCADE,
@@ -76,6 +77,7 @@ statements = [
         updated_at TIMESTAMP DEFAULT NOW(),
         UNIQUE(account_id, symbol)
     )""",
+
     """CREATE TABLE IF NOT EXISTS jobs (
         id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
         clerk_user_id VARCHAR(255) REFERENCES users(clerk_user_id) ON DELETE CASCADE,
@@ -92,13 +94,15 @@ statements = [
         completed_at TIMESTAMP,
         updated_at TIMESTAMP DEFAULT NOW()
     )""",
+
     # Indexes
     "CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(clerk_user_id)",
     "CREATE INDEX IF NOT EXISTS idx_positions_account ON positions(account_id)",
     "CREATE INDEX IF NOT EXISTS idx_positions_symbol ON positions(symbol)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(clerk_user_id)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)",
-    # Function for timestamps
+
+    # Function for automatic timestamps
     """CREATE OR REPLACE FUNCTION update_updated_at_column()
     RETURNS TRIGGER AS $$
     BEGIN
@@ -106,67 +110,131 @@ statements = [
         RETURN NEW;
     END;
     $$ LANGUAGE plpgsql""",
+
     # Triggers
     """CREATE TRIGGER update_users_updated_at BEFORE UPDATE ON users
         FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()""",
+
     """CREATE TRIGGER update_instruments_updated_at BEFORE UPDATE ON instruments
         FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()""",
+
     """CREATE TRIGGER update_accounts_updated_at BEFORE UPDATE ON accounts
         FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()""",
+
     """CREATE TRIGGER update_positions_updated_at BEFORE UPDATE ON positions
         FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()""",
+
     """CREATE TRIGGER update_jobs_updated_at BEFORE UPDATE ON jobs
         FOR EACH ROW EXECUTE FUNCTION update_updated_at_column()""",
 ]
 
-print("🚀 Running database migrations...")
-print("=" * 50)
 
-success_count = 0
-error_count = 0
+def get_statement_type(stmt):
+    """Identify the type of database statement."""
 
-for i, stmt in enumerate(statements, 1):
-    # Get a description of what we're creating
-    stmt_type = "statement"
-    if "CREATE TABLE" in stmt.upper():
-        stmt_type = "table"
-    elif "CREATE INDEX" in stmt.upper():
-        stmt_type = "index"
-    elif "CREATE TRIGGER" in stmt.upper():
-        stmt_type = "trigger"
-    elif "CREATE FUNCTION" in stmt.upper():
-        stmt_type = "function"
-    elif "CREATE EXTENSION" in stmt.upper():
-        stmt_type = "extension"
+    upper_stmt = stmt.upper()
 
-    # First non-empty line for display
-    first_line = next(l for l in stmt.split("\n") if l.strip())[:60]
-    print(f"\n[{i}/{len(statements)}] Creating {stmt_type}...")
-    print(f"    {first_line}...")
+    if "CREATE TABLE" in upper_stmt:
+        return "table"
+    if "CREATE INDEX" in upper_stmt:
+        return "index"
+    if "CREATE TRIGGER" in upper_stmt:
+        return "trigger"
+    if "CREATE FUNCTION" in upper_stmt:
+        return "function"
+    if "CREATE EXTENSION" in upper_stmt:
+        return "extension"
+
+    return "statement"
+
+
+def run_migrations():
+    """Execute all migration statements against Neon PostgreSQL."""
+
+    print("Running Neon database migrations...")
+    print("=" * 50)
+
+    success_count = 0
+    error_count = 0
+
+    connection = None
 
     try:
-        response = client.execute_statement(
-            resourceArn=cluster_arn, secretArn=secret_arn, database=database, sql=stmt
+        connection = psycopg.connect(
+            database_url,
+            sslmode="require",
+            autocommit=True,
+            connect_timeout=10,
         )
-        print(f"    ✅ Success")
-        success_count += 1
 
-    except ClientError as e:
-        error_msg = e.response["Error"]["Message"]
-        if "already exists" in error_msg.lower():
-            print(f"    ⚠️  Already exists (skipping)")
-            success_count += 1
-        else:
-            print(f"    ❌ Error: {error_msg[:100]}")
-            error_count += 1
+        print("Connected to Neon PostgreSQL successfully.")
 
-print("\n" + "=" * 50)
-print(f"Migration complete: {success_count} successful, {error_count} errors")
+        for i, stmt in enumerate(statements, 1):
+            stmt_type = get_statement_type(stmt)
 
-if error_count == 0:
-    print("\n✅ All migrations completed successfully!")
-    print("\n📝 Next steps:")
-    print("1. Load seed data: uv run seed_data.py")
-    print("2. Test database operations: uv run test_db.py")
-else:
-    print(f"\n⚠️  Some statements failed. Check errors above.")
+            first_line = next(
+                line for line in stmt.split("\n") if line.strip()
+            )[:60]
+
+            print(
+                f"\n[{i}/{len(statements)}] Creating {stmt_type}..."
+            )
+            print(f"    {first_line}...")
+
+            try:
+                # Recreate existing triggers safely.
+                if stmt_type == "trigger":
+                    match = re.search(
+                        r"CREATE\s+TRIGGER\s+(\w+).*?\bON\s+(\w+)",
+                        stmt,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+
+                    if not match:
+                        raise ValueError(
+                            f"Could not parse trigger statement: {stmt}"
+                        )
+
+                    trigger_name, table_name = match.groups()
+
+                    connection.execute(
+                        f"DROP TRIGGER IF EXISTS {trigger_name} "
+                        f"ON {table_name}"
+                    )
+
+                connection.execute(stmt)
+
+                print("    Success")
+                success_count += 1
+
+            except (psycopg.Error, ValueError) as error:
+                print(f"    ERROR: {str(error)[:200]}")
+                error_count += 1
+
+    except psycopg.Error as error:
+        print(f"\nDatabase connection failed: {error}")
+        error_count += 1
+
+    finally:
+        if connection is not None:
+            connection.close()
+            print("\nDatabase connection closed.")
+
+    print("\n" + "=" * 50)
+    print(
+        f"Migration complete: {success_count} successful, "
+        f"{error_count} errors"
+    )
+
+    if error_count == 0:
+        print("\nAll migrations completed successfully!")
+        print("\nNext steps:")
+        print("1. Load seed data using seed_data.py")
+        print("2. Verify the database.")
+    else:
+        print("\nSome migrations failed. Review the errors above.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    run_migrations()

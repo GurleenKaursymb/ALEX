@@ -1,6 +1,6 @@
 """
-Database package for Alex Financial Planner
-Provides database models, schemas, and Data API client
+Database package for Alex Financial Planner.
+Provides database models, schemas, and Neon PostgreSQL client.
 """
 
 from .client import DataAPIClient

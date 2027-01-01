@@ -213,8 +213,8 @@ class Positions(BaseModel):
             {'name': 'as_of_date', 'value': {'stringValue': date.today().isoformat()}}
         ]
         response = self.db.execute(sql, params)
-        if response.get('records'):
-            return response['records'][0][0].get('stringValue')
+        if response:
+            return response[0].get('id')
         return None
 
 
@@ -300,10 +300,9 @@ class Jobs(BaseModel):
 class Database:
     """Main database interface providing access to all models"""
     
-    def __init__(self, cluster_arn: str = None, secret_arn: str = None,
-                 database: str = None, region: str = None):
-        """Initialize database with all model classes"""
-        self.client = DataAPIClient(cluster_arn, secret_arn, database, region)
+    def __init__(self):
+        """Initialize database with Neon PostgreSQL and all model classes"""
+        self.client = DataAPIClient()
         
         # Initialize all models
         self.users = Users(self.client)

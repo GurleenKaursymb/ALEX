@@ -104,7 +104,45 @@ I then ran uv run test_research.py from backend/researcher.
 
 — I also explored an optional automated research feature using Amazon EventBridge and another Lambda function. When enabled, the scheduler triggers research every two hours. This allows the knowledge base to continuously collect financial information without requiring every research request to be started manually. I kept the scheduler disabled to avoid unnecessary background executions and potential AWS costs. 
 
+→ The fifth phase was about building the database layer, which would allow the different services to store, retrieve, and manage information. The original project Repo used Amazon Aurora Serverless v2 with the AWS Data API. But since Aurora Serverless v2 requires a paid AWS account configuration that is unavailable under my AWS Free plan, I adapted the database layer to us Neon-PostgreSQL Free instead. 
 
+My goal was to preserve the original application architecture and functionality while changing only the database infrastructure and its connection method. 
+
+The reason why ALEX requires a database in the first place is that an AI application cannot rely on temporary memory alone. There needs to be a place to store information so that the data remains available even if the application stops or restarts. 
+
+The original repo connects to Aurora through AWS data API which allows applications to execute SQL statements through AWS-managed API calls instead of maintaining a conventional database connection themselves. In simpler language, instead of connecting directly to the database, an application sends SQL commands to AWS, and AWS passes those commands to the Aurora database and returns the results. 
+
+Instead of using Aurora, I created a database on Neon, which offers PostgreSQL databases on a Free plan. Instead of storing the database on my own computer, Neon stores it on its servers. This means ALEX can access the same database whenever it needs information. And my python application communicates with Neon using a PostgreSQL client. When ALEX needs information, the client sends a request to Neon. Neon processes the request and sends the result back. 
+
+This was the most important code adaptation - replacing the original Aurora Data API client with a PostgreSQL client. The original application was designed around AWS Data API requests. Those requests use a different format from ordinary PostgreSQL database queries. Rather than rewriting every database model and application service, I created a compatibility layer in backend/database/src/client.py 
+
+* The new client uses Psycopg 3, the PostgreSQL driver for Python. 
+* The original application models were written to use the AWS Data API's parameter format. For example, the old client could receive parameters formatted with fields such as stringValue, longValue, doubleValue, booleanValue, and isNull. The new client converts those parameter formats into values that PostgreSQL can understand. It also converts named SQL parameters from the original format into Psycopg-compatible placeholders. This allowed me to preserve most of the original database models and their existing calling patterns. So the existing application components could continue to instantiate DataAPIClient without requiring a complete rewrite of every service.
+
+There were two main reasons for choosing Neon:
+
+* It could be hosted with a free plan. 
+* Automatic Suspension: Neon can pause its compute resources when the database is not being used and then start them automatically when ALEX needs the database again. 
+
+— After connecting ALEX to Neon, I ran 17 database migration steps which all completed successfully. A migration is a set of instructions which tell the database what to create or change. 
+
+— I also created indexes which help the database to find information faster, Triggers which automatically perform certain actions when data changes, such as updating timestamps, and UUID extensions which allow the database to generate and work with unique IDs for records. 
+
+* After creating the database tables, I needed to put some initial financial data into them. I did this using a script called seed_data.py - Seeding basically means adding initial data to a database so that the application has information to work with. The script helped me successfully add 22 financial instruments which gave ALEX some starting financial data to use when working with investment and portfolio information.
+
+— ALEX uses a shared database package so that multiple backend services can access the same database functionality. This shared folder was located inside backend/database. The Database class was updated to initialize the PostgreSQL client and connect the models to it. So, I successfully rebuilt and synchronised the package. 
+
+— Since I changed from Aurora to Neon, I needed to make sure that the exisiting ALEX code could work with the new database. Like mentioned, I kept the database models mostly unchanged and updated the database client underneath to use PostgreSQL. I also made one small change in backend/planner/market.py : Changed .execute() to .query() because the new PostgreSQL client uses .query() to retrieve records.
+
+— The next step was performing multiple steps to ensure that the database layer was working:
+
+* Connection Test: The connection test successfully connected to Neon PostgreSQL and confirmed that the database was accessible.
+* Migration Test: The migration script successfully executed all 17 migrations, and there were zero migration errors. 
+* Seed Test: The seed script successfully inserted 22 financial instruments.
+* Database Verification: The verification script confirmed that all five expected tables existed.
+* Model Layer Test: This tested the shared database models rather than only testing raw SQL connectivity. The model layer test completed successfully and closed its database connection.
+
+— The next step was performing AWS Terraform Cleanup. Since the original Terraform configuration attempted to create Aurora infrastructure, it was necessary to clean up the AWS resources associated with the failed deployment.
 
 
 

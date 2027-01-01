@@ -1,310 +1,277 @@
+
 """
-Aurora Data API Client Wrapper
-Provides a simple interface for database operations
+PostgreSQL Client for Neon
+Provides a compatible interface for ALEX database operations.
 """
 
-import boto3
-import json
+import logging
 import os
-from typing import List, Dict, Any, Optional, Tuple
+import re
+import uuid
+
 from datetime import date, datetime
 from decimal import Decimal
-from botocore.exceptions import ClientError
-import logging
+from typing import Any, Dict, List, Optional
 
-# Try to load .env file if it exists
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv(override=True)
-except ImportError:
-    pass  # dotenv not installed, continue without it
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 logger = logging.getLogger(__name__)
 
 
-class DataAPIClient:
-    """Wrapper for AWS RDS Data API to simplify database operations"""
+class PostgresClient:
+    """PostgreSQL client for Neon using psycopg 3."""
 
-    def __init__(
-        self,
-        cluster_arn: str = None,
-        secret_arn: str = None,
-        database: str = None,
-        region: str = None,
-    ):
-        """
-        Initialize Data API client
+    def __init__(self, database: str = None):
+        # Legacy arguments are retained temporarily for compatibility.
+        self.database = database or os.environ.get("DATABASE_NAME", "neondb")
 
-        Args:
-            cluster_arn: Aurora cluster ARN (or from env AURORA_CLUSTER_ARN)
-            secret_arn: Secrets Manager ARN (or from env AURORA_SECRET_ARN)
-            database: Database name (or from env AURORA_DATABASE)
-            region: AWS region (or from env AWS_REGION)
-        """
-        self.cluster_arn = cluster_arn or os.environ.get("AURORA_CLUSTER_ARN")
-        self.secret_arn = secret_arn or os.environ.get("AURORA_SECRET_ARN")
-        self.database = database or os.environ.get("AURORA_DATABASE", "alex")
+        self.database_url = os.environ.get("DATABASE_URL")
 
-        if not self.cluster_arn or not self.secret_arn:
+        if not self.database_url:
             raise ValueError(
-                "Missing required Aurora configuration. "
-                "Set AURORA_CLUSTER_ARN and AURORA_SECRET_ARN environment variables."
+                "Missing DATABASE_URL. "
+                "Set DATABASE_URL to your Neon PostgreSQL connection string."
             )
 
-        self.region = os.environ.get("DEFAULT_AWS_REGION", "us-east-1")
-        self.client = boto3.client("rds-data", region_name=self.region)
+        # Require encrypted connections to the hosted database.
+        self.connection = psycopg.connect(
+            self.database_url,
+            sslmode="require",
+            row_factory=dict_row,
+            autocommit=True,
+            connect_timeout=10,
+        )
 
-    def execute(self, sql: str, parameters: List[Dict] = None) -> Dict:
-        """
-        Execute a SQL statement
+        self._transaction_id = None
 
-        Args:
-            sql: SQL statement to execute
-            parameters: Optional list of parameters for prepared statement
+        logger.info("Connected to PostgreSQL database.")
 
-        Returns:
-            Response from Data API
-        """
+    def _convert_parameters(self, parameters=None) -> Dict[str, Any]:
+        """Convert both normal dictionaries and legacy Data API parameters."""
+
+        if not parameters:
+            return {}
+
+        if isinstance(parameters, dict):
+            values = parameters
+        else:
+            values = {}
+
+            for parameter in parameters:
+                name = parameter["name"]
+                value = parameter.get("value", {})
+
+                if value.get("isNull"):
+                    converted = None
+                elif "stringValue" in value:
+                    converted = value["stringValue"]
+                elif "longValue" in value:
+                    converted = value["longValue"]
+                elif "doubleValue" in value:
+                    converted = value["doubleValue"]
+                elif "booleanValue" in value:
+                    converted = value["booleanValue"]
+                else:
+                    converted = None
+
+                values[name] = converted
+
+        # Adapt Python dictionaries/lists for PostgreSQL JSONB columns.
+        return {
+            key: Jsonb(value) if isinstance(value, (dict, list)) else value
+            for key, value in values.items()
+        }
+
+    def _convert_sql(self, sql: str) -> str:
+        """Convert Aurora-style :name placeholders to psycopg %(name)s."""
+
+        return re.sub(
+            r"(?<!:):([A-Za-z_][A-Za-z0-9_]*)",
+            r"%(\1)s",
+            sql,
+        )
+
+    def _run(self, sql: str, parameters=None):
+        """Execute SQL and return rows and affected-row count."""
+
+        converted_sql = self._convert_sql(sql)
+        converted_parameters = self._convert_parameters(parameters)
+
         try:
-            kwargs = {
-                "resourceArn": self.cluster_arn,
-                "secretArn": self.secret_arn,
-                "database": self.database,
-                "sql": sql,
-                "includeResultMetadata": True,  # Include column names
-            }
+            with self.connection.cursor() as cursor:
+                cursor.execute(converted_sql, converted_parameters)
 
-            if parameters:
-                kwargs["parameters"] = parameters
+                rows = (
+                    cursor.fetchall()
+                    if cursor.description is not None
+                    else []
+                )
 
-            response = self.client.execute_statement(**kwargs)
-            return response
+                return rows, cursor.rowcount
 
-        except ClientError as e:
-            logger.error(f"Database error: {e}")
+        except psycopg.Error:
+            logger.exception("PostgreSQL query failed.")
             raise
 
-    def query(self, sql: str, parameters: List[Dict] = None) -> List[Dict]:
-        """
-        Execute a SELECT query and return results as list of dicts
+    def execute(self, sql: str, parameters=None) -> List[Dict]:
+        """Execute SQL and return any rows produced by the statement."""
 
-        Args:
-            sql: SELECT statement
-            parameters: Optional parameters
+        rows, _ = self._run(sql, parameters)
+        return rows
 
-        Returns:
-            List of dictionaries with column names as keys
-        """
-        response = self.execute(sql, parameters)
+    def query(self, sql: str, parameters=None) -> List[Dict]:
+        """Execute a SELECT query and return dictionaries."""
 
-        if "records" not in response:
-            return []
+        return self.execute(sql, parameters)
 
-        # Extract column names
-        columns = [col["name"] for col in response.get("columnMetadata", [])]
+    def query_one(self, sql: str, parameters=None) -> Optional[Dict]:
+        """Return the first query result, or None."""
 
-        # Convert records to dictionaries
-        results = []
-        for record in response["records"]:
-            row = {}
-            for i, col in enumerate(columns):
-                value = self._extract_value(record[i])
-                row[col] = value
-            results.append(row)
-
-        return results
-
-    def query_one(self, sql: str, parameters: List[Dict] = None) -> Optional[Dict]:
-        """
-        Execute a SELECT query and return first result
-
-        Args:
-            sql: SELECT statement
-            parameters: Optional parameters
-
-        Returns:
-            Dictionary with column names as keys, or None if no results
-        """
         results = self.query(sql, parameters)
         return results[0] if results else None
 
-    def insert(self, table: str, data: Dict, returning: str = None) -> str:
-        """
-        Insert a record into a table
+    def insert(
+        self,
+        table: str,
+        data: Dict,
+        returning: str = None,
+    ) -> Optional[str]:
+        """Insert a record and optionally return a column value."""
 
-        Args:
-            table: Table name
-            data: Dictionary of column names and values
-            returning: Column to return (e.g., 'id', 'clerk_user_id')
+        if not data:
+            raise ValueError("Cannot insert an empty record.")
 
-        Returns:
-            Value of returning column if specified
-        """
         columns = list(data.keys())
         placeholders = []
 
-        # Check if columns need type casting
-        for col in columns:
-            if isinstance(data[col], (dict, list)):
-                placeholders.append(f":{col}::jsonb")
-            elif isinstance(data[col], Decimal):
-                placeholders.append(f":{col}::numeric")
-            elif isinstance(data[col], date) and not isinstance(data[col], datetime):
-                placeholders.append(f":{col}::date")
-            elif isinstance(data[col], datetime):
-                placeholders.append(f":{col}::timestamp")
-            else:
-                placeholders.append(f":{col}")
+        for column, value in data.items():
+            placeholder = f":{column}"
 
-        sql = f"""
-            INSERT INTO {table} ({", ".join(columns)})
-            VALUES ({", ".join(placeholders)})
-        """
+            if isinstance(value, (dict, list)):
+                placeholder += "::jsonb"
+            elif isinstance(value, Decimal):
+                placeholder += "::numeric"
+            elif isinstance(value, datetime):
+                placeholder += "::timestamp"
+            elif isinstance(value, date):
+                placeholder += "::date"
 
-        # Add RETURNING clause if specified
+            placeholders.append(placeholder)
+
+        sql = (
+            f"INSERT INTO {table} ({', '.join(columns)}) "
+            f"VALUES ({', '.join(placeholders)})"
+        )
+
         if returning:
             sql += f" RETURNING {returning}"
 
-        parameters = self._build_parameters(data)
-        response = self.execute(sql, parameters)
+        rows, _ = self._run(sql, data)
 
-        # Return value if RETURNING was used
-        if returning and response.get("records"):
-            return self._extract_value(response["records"][0][0])
+        if returning and rows:
+            return rows[0].get(returning)
+
         return None
 
-    def update(self, table: str, data: Dict, where: str, where_params: Dict = None) -> int:
-        """
-        Update records in a table
+    def update(
+        self,
+        table: str,
+        data: Dict,
+        where: str,
+        where_params: Dict = None,
+    ) -> int:
+        """Update records and return the number of affected rows."""
 
-        Args:
-            table: Table name
-            data: Dictionary of columns to update
-            where: WHERE clause (without WHERE keyword)
-            where_params: Parameters for WHERE clause
+        if not data:
+            return 0
 
-        Returns:
-            Number of affected rows
-        """
-        # Build SET clause with type casting where needed
         set_parts = []
-        for col, val in data.items():
-            if isinstance(val, (dict, list)):
-                set_parts.append(f"{col} = :{col}::jsonb")
-            elif isinstance(val, Decimal):
-                set_parts.append(f"{col} = :{col}::numeric")
-            elif isinstance(val, date) and not isinstance(val, datetime):
-                set_parts.append(f"{col} = :{col}::date")
-            elif isinstance(val, datetime):
-                set_parts.append(f"{col} = :{col}::timestamp")
-            else:
-                set_parts.append(f"{col} = :{col}")
 
-        set_clause = ", ".join(set_parts)
+        for column, value in data.items():
+            placeholder = f":{column}"
 
-        sql = f"""
-            UPDATE {table}
-            SET {set_clause}
-            WHERE {where}
-        """
+            if isinstance(value, (dict, list)):
+                placeholder += "::jsonb"
+            elif isinstance(value, Decimal):
+                placeholder += "::numeric"
+            elif isinstance(value, datetime):
+                placeholder += "::timestamp"
+            elif isinstance(value, date):
+                placeholder += "::date"
 
-        # Combine data and where parameters
-        all_params = {**data, **(where_params or {})}
-        parameters = self._build_parameters(all_params)
+            set_parts.append(f"{column} = {placeholder}")
 
-        response = self.execute(sql, parameters)
-        return response.get("numberOfRecordsUpdated", 0)
+        sql = (
+            f"UPDATE {table} "
+            f"SET {', '.join(set_parts)} "
+            f"WHERE {where}"
+        )
 
-    def delete(self, table: str, where: str, where_params: Dict = None) -> int:
-        """
-        Delete records from a table
+        parameters = {**data, **(where_params or {})}
+        _, row_count = self._run(sql, parameters)
 
-        Args:
-            table: Table name
-            where: WHERE clause (without WHERE keyword)
-            where_params: Parameters for WHERE clause
+        return max(row_count, 0)
 
-        Returns:
-            Number of deleted rows
-        """
+    def delete(
+        self,
+        table: str,
+        where: str,
+        where_params: Dict = None,
+    ) -> int:
+        """Delete records and return the number of affected rows."""
+
         sql = f"DELETE FROM {table} WHERE {where}"
-        parameters = self._build_parameters(where_params) if where_params else None
+        _, row_count = self._run(sql, where_params)
 
-        response = self.execute(sql, parameters)
-        return response.get("numberOfRecordsUpdated", 0)
+        return max(row_count, 0)
 
     def begin_transaction(self) -> str:
-        """Begin a database transaction"""
-        response = self.client.begin_transaction(
-            resourceArn=self.cluster_arn, secretArn=self.secret_arn, database=self.database
-        )
-        return response["transactionId"]
+        """Begin an explicit transaction."""
+
+        if self._transaction_id is not None:
+            raise RuntimeError("A transaction is already active.")
+
+        self.connection.execute("BEGIN")
+        self._transaction_id = str(uuid.uuid4())
+
+        return self._transaction_id
 
     def commit_transaction(self, transaction_id: str):
-        """Commit a database transaction"""
-        self.client.commit_transaction(
-            resourceArn=self.cluster_arn, secretArn=self.secret_arn, transactionId=transaction_id
-        )
+        """Commit the active transaction."""
+
+        self._check_transaction(transaction_id)
+
+        try:
+            self.connection.execute("COMMIT")
+        finally:
+            self._transaction_id = None
 
     def rollback_transaction(self, transaction_id: str):
-        """Rollback a database transaction"""
-        self.client.rollback_transaction(
-            resourceArn=self.cluster_arn, secretArn=self.secret_arn, transactionId=transaction_id
-        )
+        """Roll back the active transaction."""
 
-    def _build_parameters(self, data: Dict) -> List[Dict]:
-        """Convert dictionary to Data API parameter format"""
-        if not data:
-            return []
+        self._check_transaction(transaction_id)
 
-        parameters = []
-        for key, value in data.items():
-            param = {"name": key}
+        try:
+            self.connection.execute("ROLLBACK")
+        finally:
+            self._transaction_id = None
 
-            if value is None:
-                param["value"] = {"isNull": True}
-            elif isinstance(value, bool):
-                param["value"] = {"booleanValue": value}
-            elif isinstance(value, int):
-                param["value"] = {"longValue": value}
-            elif isinstance(value, float):
-                param["value"] = {"doubleValue": value}
-            elif isinstance(value, Decimal):
-                param["value"] = {"stringValue": str(value)}
-            elif isinstance(value, (date, datetime)):
-                param["value"] = {"stringValue": value.isoformat()}
-            elif isinstance(value, dict):
-                param["value"] = {"stringValue": json.dumps(value)}
-            elif isinstance(value, list):
-                param["value"] = {"stringValue": json.dumps(value)}
-            else:
-                param["value"] = {"stringValue": str(value)}
+    def _check_transaction(self, transaction_id: str):
+        if (
+            self._transaction_id is None
+            or transaction_id != self._transaction_id
+        ):
+            raise ValueError("Invalid or inactive transaction ID.")
 
-            parameters.append(param)
+    def close(self):
+        """Close the PostgreSQL connection."""
 
-        return parameters
+        if self.connection and not self.connection.closed:
+            self.connection.close()
+            logger.info("PostgreSQL connection closed.")
 
-    def _extract_value(self, field: Dict) -> Any:
-        """Extract value from Data API field response"""
-        if field.get("isNull"):
-            return None
-        elif "booleanValue" in field:
-            return field["booleanValue"]
-        elif "longValue" in field:
-            return field["longValue"]
-        elif "doubleValue" in field:
-            return field["doubleValue"]
-        elif "stringValue" in field:
-            value = field["stringValue"]
-            # Try to parse JSON if it looks like JSON
-            if value and value[0] in ["{", "["]:
-                try:
-                    return json.loads(value)
-                except json.JSONDecodeError:
-                    pass
-            return value
-        elif "blobValue" in field:
-            return field["blobValue"]
-        else:
-            return None
+
+# Temporary compatibility alias for existing ALEX imports.
+DataAPIClient = PostgresClient

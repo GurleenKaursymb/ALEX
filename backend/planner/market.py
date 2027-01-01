@@ -126,7 +126,7 @@ def get_all_portfolio_symbols(db) -> Set[str]:
 
     try:
         # Get all positions (this might need pagination for large datasets)
-        all_positions = db.db.execute(
+        all_positions = db.db.query(
             "SELECT DISTINCT symbol FROM positions"
         )
 
